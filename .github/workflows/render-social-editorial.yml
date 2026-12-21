@@ -1,0 +1,103 @@
+name: Olechollos · Social Editorial
+on:
+  workflow_dispatch:
+    inputs:
+      image_path:
+        description: Four-scene editorial JPEG
+        required: true
+        type: string
+      output_name:
+        description: Output file name
+        required: true
+        type: string
+      narration:
+        description: JSON array of four Spanish narration segments
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: social-editorial-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Install local rendering tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
+      - name: Render and verify
+        env:
+          EDITORIAL_INPUT: ${{ inputs.image_path }}
+          EDITORIAL_OUTPUT: ${{ inputs.output_name }}
+          EDITORIAL_NARRATION: ${{ inputs.narration }}
+        run: |
+          cat > /tmp/olechollos-render-social.py <<'PYTHON'
+          #!/usr/bin/env python3
+          """Render four editorial scenes with Spanish narration, no external TTS service."""
+          import json, os, re, subprocess as sp, tempfile, pathlib, sys
+          def run(*a):
+              sp.run(list(a),check=True,stdout=sp.DEVNULL,stderr=sp.PIPE)
+          def probe(path):
+              return json.loads(sp.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(path)]))
+          def render(src,out,voice,tts="espeak-ng"):
+              src=pathlib.Path(src).resolve();out=pathlib.Path(out).resolve()
+              if not isinstance(voice,list) or len(voice)!=4 or any(not isinstance(x,str) or not x.strip() or len(x)>240 for x in voice):
+                  raise ValueError("Four non-empty narration segments required")
+              st=next(s for s in probe(src)["streams"] if s["codec_type"]=="video")
+              if (st["width"],st["height"])!=(1080,7680):
+                  raise ValueError("Expected 1080 x 7680 editorial storyboard")
+              out.parent.mkdir(parents=True,exist_ok=True)
+              with tempfile.TemporaryDirectory() as d:
+                  d=pathlib.Path(d); parts=[]
+                  for i,line in enumerate(voice):
+                      wav=d/f"voice{i}.wav";mp=d/f"part{i}.mp4";frame=d/f"frame{i}.png"
+                      run("ffmpeg","-v","error","-y","-i",str(src),"-vf",f"crop=1080:1920:0:{1920*i}","-frames:v","1","-threads","1",str(frame))
+                      # Command-line arguments are separate; text is NEVER interpreted as shell.
+                      run(tts,"-v","es","-s","180","-w",str(wav),"--",line)
+                      audio=probe(wav);dur=float(audio["format"]["duration"])
+                      if dur<=0:raise ValueError("TTS returned empty narration")
+                      speed=max(1,dur/4.15)
+                      if speed>2:raise ValueError("Narration too long for a scene")
+                      # Four hard scene cuts. Gentle zoom from 1.0 to 1.015 moves each clip
+                      # while retaining the editorial safe areas.
+                      vf=f"zoompan=z='1+0.00010*on':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30,format=yuv420p"
+                      run("ffmpeg","-v","error","-y","-loop","1","-framerate","30","-i",str(frame),
+                          "-i",str(wav),"-map","0:v:0","-map","1:a:0","-vf",vf,
+                          "-af",f"atempo={speed:.5f},apad,afade=t=out:st=4.25:d=0.25",
+                          "-t","4.5","-c:v","libx264","-preset","veryfast","-threads","2","-crf","20",
+                          "-r","30","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-ar","48000","-ac","1","-movflags","+faststart",str(mp))
+                      parts.append(mp)
+                  manifest=d/"concat.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in parts))
+                  run("ffmpeg","-v","error","-y","-f","concat","-safe","1","-i",str(manifest),"-c","copy","-movflags","+faststart",str(out))
+              streams=probe(out);v=next(s for s in streams["streams"] if s["codec_type"]=="video");a=next(s for s in streams["streams"] if s["codec_type"]=="audio")
+              if v["codec_name"]!="h264" or a["codec_name"]!="aac" or (v["width"],v["height"])!=(1080,1920) or not 17.8<=float(streams["format"]["duration"])<=18.5:
+                  raise ValueError("Output format check failed")
+              print("Validated H264/AAC portrait video, four scenes:",streams["format"]["duration"],"s")
+          if __name__=="__main__":
+              src=os.environ["EDITORIAL_INPUT"];output=os.environ["EDITORIAL_OUTPUT"]
+              if not re.fullmatch(r"inputs/social-[0-9a-f]{12}-[0-9a-f-]{36}\.jpg",src):raise ValueError("Invalid input path")
+              if not re.fullmatch(r"social-[0-9a-f]{12}-[0-9a-f-]{36}\.mp4",output):raise ValueError("Invalid output name")
+              render(src,"renders/"+output,json.loads(os.environ["EDITORIAL_NARRATION"]))
+          PYTHON
+          python3 /tmp/olechollos-render-social.py
+      - name: Publish file for existing Meta bridge
+        env:
+          EDITORIAL_OUTPUT: ${{ inputs.output_name }}
+        run: |
+          set -euo pipefail
+          [[ "$EDITORIAL_OUTPUT" =~ ^social-[0-9a-f]{12}-[0-9a-f-]{36}\.mp4$ ]]
+          git config user.name "Olechollos Renderer"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -- "renders/$EDITORIAL_OUTPUT"
+          git commit -m "Render editorial reel"
+          for attempt in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep 3
+          done
+          exit 1
