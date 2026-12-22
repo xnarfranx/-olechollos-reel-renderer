@@ -82,7 +82,7 @@ jobs:
                       vf=f"zoompan=z='1+0.00010*on':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30,format=yuv420p"
                       run("ffmpeg","-v","error","-y","-loop","1","-framerate","30","-i",str(frame),
                           "-i",str(wav),"-map","0:v:0","-map","1:a:0","-vf",vf,
-                          "-af","apad",
+                          "-af","volume=-4dB,apad",
                           "-t",f"{scene:.6f}","-c:v","libx264","-preset","veryfast","-threads","2","-crf","20",
                           "-r","30","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-ar","48000","-ac","1","-movflags","+faststart",str(mp))
                       parts.append(mp)
