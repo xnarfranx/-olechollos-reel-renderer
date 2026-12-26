@@ -14,6 +14,11 @@ on:
         description: JSON array of four Spanish narration segments
         required: true
         type: string
+      preview_only:
+        description: Test render without advancing audiovisual rotation
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: write
 concurrency:
@@ -34,71 +39,13 @@ jobs:
           python3 -m venv /tmp/ole-piper
           /tmp/ole-piper/bin/python -m pip install --disable-pip-version-check piper-tts==1.9.0
           mkdir -p /tmp/ole-voice
-          /tmp/ole-piper/bin/python -m piper_tts.download_voices es_ES-davefx-medium --data-dir /tmp/ole-voice
       - name: Render and verify
         env:
           EDITORIAL_INPUT: ${{ inputs.image_path }}
           EDITORIAL_OUTPUT: ${{ inputs.output_name }}
           EDITORIAL_NARRATION: ${{ inputs.narration }}
-        run: |
-          cat > /tmp/olechollos-render-social.py <<'PYTHON'
-          #!/usr/bin/env python3
-          """Render four editorial scenes with local Spanish neural speech, never time-compressed."""
-          import json, os, re, subprocess as sp, tempfile, pathlib, math, wave
-          from piper_tts import PiperVoice
-          def run(*a):
-              sp.run(list(a),check=True,stdout=sp.DEVNULL,stderr=sp.PIPE)
-          def probe(path):
-              return json.loads(sp.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(path)]))
-          def render(src,out,voice):
-              src=pathlib.Path(src).resolve();out=pathlib.Path(out).resolve()
-              if not isinstance(voice,list) or len(voice)!=4 or any(not isinstance(x,str) or not x.strip() or len(x)>240 for x in voice):
-                  raise ValueError("Four non-empty narration segments required")
-              st=next(s for s in probe(src)["streams"] if s["codec_type"]=="video")
-              if (st["width"],st["height"])!=(1080,7680):
-                  raise ValueError("Expected 1080 x 7680 editorial storyboard")
-              out.parent.mkdir(parents=True,exist_ok=True)
-              model=PiperVoice.load("/tmp/ole-voice/es_ES-davefx-medium.onnx")
-              total=0.0
-              with tempfile.TemporaryDirectory() as d:
-                  d=pathlib.Path(d); parts=[]
-                  for i,line in enumerate(voice):
-                      wav=d/f"voice{i}.wav";mp=d/f"part{i}.mp4";frame=d/f"frame{i}.png"
-                      run("ffmpeg","-v","error","-y","-i",str(src),"-vf",f"crop=1080:1920:0:{1920*i}","-frames:v","1","-threads","1",str(frame))
-                      # Local voice: normalize units for clear Spanish pronunciation.
-                      spoken=re.sub(r"(?<=\d)\s*kg\b"," kilos",line,flags=re.I)
-                      spoken=re.sub(r"(?<=\d),00(?=\s*€)","",spoken)
-                      spoken=re.sub(r"\s*€"," euros",spoken)
-                      with wave.open(str(wav),"wb") as w:
-                          model.synthesize_wav(spoken,w)
-                      audio=probe(wav);dur=float(audio["format"]["duration"])
-                      if not math.isfinite(dur) or dur<=0 or dur>20:raise ValueError("Invalid narration duration")
-                      # Preserve natural cadence. Allow room after the sentence; align to video frames.
-                      scene=max(4.5,math.ceil((dur+0.40)*30)/30)
-                      total+=scene
-                      print(f"Scene {i+1}: voice {dur:.3f}s, video {scene:.3f}s",flush=True)
-                      # Four hard scene cuts. Gentle zoom from 1.0 to 1.015 moves each clip
-                      # while retaining the editorial safe areas.
-                      vf=f"zoompan=z='1+0.00010*on':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30,format=yuv420p"
-                      run("ffmpeg","-v","error","-y","-loop","1","-framerate","30","-i",str(frame),
-                          "-i",str(wav),"-map","0:v:0","-map","1:a:0","-vf",vf,
-                          "-af","volume=-4dB,apad",
-                          "-t",f"{scene:.6f}","-c:v","libx264","-preset","veryfast","-threads","2","-crf","20",
-                          "-r","30","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-ar","48000","-ac","1","-movflags","+faststart",str(mp))
-                      parts.append(mp)
-                  manifest=d/"concat.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in parts))
-                  run("ffmpeg","-v","error","-y","-f","concat","-safe","1","-i",str(manifest),"-c","copy","-movflags","+faststart",str(out))
-              streams=probe(out);v=next(s for s in streams["streams"] if s["codec_type"]=="video");a=next(s for s in streams["streams"] if s["codec_type"]=="audio")
-              if v["codec_name"]!="h264" or a["codec_name"]!="aac" or (v["width"],v["height"])!=(1080,1920) or abs(float(streams["format"]["duration"])-total)>0.3:
-                  raise ValueError("Output format check failed")
-              print("Validated H264/AAC portrait video, four scenes, Piper es_ES-davefx-medium:",streams["format"]["duration"],"s")
-          if __name__=="__main__":
-              src=os.environ["EDITORIAL_INPUT"];output=os.environ["EDITORIAL_OUTPUT"]
-              if not re.fullmatch(r"inputs/social-[0-9a-f]{12}-[0-9a-f-]{36}\.jpg",src):raise ValueError("Invalid input path")
-              if not re.fullmatch(r"social-[0-9a-f]{12}-[0-9a-f-]{36}\.mp4",output):raise ValueError("Invalid output name")
-              render(src,"renders/"+output,json.loads(os.environ["EDITORIAL_NARRATION"]))
-          PYTHON
-          /tmp/ole-piper/bin/python /tmp/olechollos-render-social.py
+          EDITORIAL_PREVIEW: ${{ inputs.preview_only }}
+        run: /tmp/ole-piper/bin/python scripts/render_social_editorial.py
       - name: Publish file for existing Meta bridge
         env:
           EDITORIAL_OUTPUT: ${{ inputs.output_name }}
@@ -108,6 +55,8 @@ jobs:
           git config user.name "Olechollos Renderer"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -- "renders/$EDITORIAL_OUTPUT"
+          if [[ -f audio/editorial-rotation.json ]]; then git add -- audio/editorial-rotation.json; fi
+          git diff --cached --quiet && exit 0
           git commit -m "Render editorial reel"
           for attempt in 1 2 3; do
             git pull --rebase && git push && exit 0
